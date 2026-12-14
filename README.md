@@ -1,4 +1,4 @@
-# AWS serverless workflow + Linux EC2 learning project
+# CC-: AWS serverless workflow + Linux EC2 learning project
 
 This project implements an S3 upload pipeline with AWS Step Functions, three Lambda processing steps, DynamoDB metadata storage, and an HTTP lookup endpoint. A separate CloudFormation template provisions an Amazon Linux 2023 EC2 instance with SSH restricted to your public IP and Systems Manager enabled.
 
