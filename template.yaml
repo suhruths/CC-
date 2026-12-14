@@ -1,0 +1,184 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: S3 document intake, Step Functions orchestration, Lambda processing, DynamoDB metadata, and HTTP lookup API.
+
+Parameters:
+  AppName:
+    Type: String
+    Default: serverless-workflow
+    AllowedPattern: '^[a-z0-9-]{3,24}$'
+  MaxObjectBytes:
+    Type: Number
+    Default: 10485760
+    Description: Maximum accepted S3 object size (10 MiB by default).
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Handler: handler.lambda_handler
+    CodeUri: src/
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref ProcessedObjects
+
+Resources:
+  UploadBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: UploadBucketInvokePermission
+    Properties:
+      BucketName: !Sub '${AWS::AccountId}-${AppName}-uploads-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt WorkflowStarterFunction.Arn
+
+  ProcessedObjects:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: objectId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: objectId
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  WorkflowStarterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handler.start_workflow
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: states:StartExecution
+              Resource: !Ref ProcessingStateMachine
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref ProcessingStateMachine
+
+  ValidateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handler.validate
+      Timeout: 30
+      Environment:
+        Variables:
+          MAX_OBJECT_BYTES: !Ref MaxObjectBytes
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref UploadBucket
+
+  EnrichFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handler.enrich
+
+  StoreFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handler.store
+      Policies:
+        - DynamoDBWritePolicy:
+            TableName: !Ref ProcessedObjects
+
+  LookupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handler.get_item
+      Events:
+        LookupApi:
+          Type: HttpApi
+          Properties:
+            Path: /items
+            Method: GET
+            ApiId: !Ref LookupApi
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ProcessedObjects
+
+  ProcessingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      Definition:
+        Comment: Validate uploaded object, enrich metadata, and store the result.
+        StartAt: ValidateObject
+        States:
+          ValidateObject:
+            Type: Task
+            Resource: !GetAtt ValidateFunction.Arn
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException]
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 3
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Next: ProcessingFailed
+            Next: EnrichMetadata
+          EnrichMetadata:
+            Type: Task
+            Resource: !GetAtt EnrichFunction.Arn
+            Next: StoreMetadata
+          StoreMetadata:
+            Type: Task
+            Resource: !GetAtt StoreFunction.Arn
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException]
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 3
+            End: true
+          ProcessingFailed:
+            Type: Fail
+            Error: ObjectProcessingFailed
+            Cause: Validation or processing failed; inspect the Step Functions execution history.
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ValidateFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref EnrichFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref StoreFunction
+
+  UploadBucketInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt WorkflowStarterFunction.Arn
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:s3:::${AWS::AccountId}-${AppName}-uploads-${AWS::Region}
+      SourceAccount: !Ref AWS::AccountId
+
+  LookupApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+
+Outputs:
+  UploadBucketName:
+    Description: Upload files here to start processing.
+    Value: !Ref UploadBucket
+  DynamoDBTableName:
+    Value: !Ref ProcessedObjects
+  StateMachineArn:
+    Value: !Ref ProcessingStateMachine
+  LookupApiUrl:
+    Value: !Sub https://${LookupApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/items
